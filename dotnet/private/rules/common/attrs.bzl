@@ -495,6 +495,28 @@ CSHARP_COMMON_ATTRS = dicts.add(
             default = "default",
             values = ["default", "true", "false"],
         ),
+        "generated_files_dir": attr.string(
+            doc = "If set, declare a directory (TreeArtifact) output of this name next to the " +
+                  "compiled assembly and expose it to source generators as the MSBuild " +
+                  "`build_property.IntermediateOutputPath` (and `OutDir`). Some source " +
+                  "generators (e.g. the Microsoft.VisualStudio.Extensibility JSON generator) do " +
+                  "not emit code via `AddSource` but instead write side-channel artifacts (such " +
+                  "as `extension.json` / `extension.vsixmanifest`) to that path during the " +
+                  "compile. Without a declared output directory Bazel discards those files when " +
+                  "the sandbox is torn down. Setting this captures them. The generated global " +
+                  "analyzer config also carries every entry from `generated_build_properties`.",
+            mandatory = False,
+            default = "",
+        ),
+        "generated_build_properties": attr.string_dict(
+            doc = "Extra `build_property.<key> = <value>` entries written into the generated " +
+                  "global analyzer config alongside the injected `IntermediateOutputPath`/`OutDir`. " +
+                  "Use this to supply the MSBuild properties a side-channel source generator reads " +
+                  "(e.g. `TargetFramework`, `RootNamespace`, `DefaultNamespace`). Only takes effect " +
+                  "when `generated_files_dir` is set.",
+            mandatory = False,
+            default = {},
+        ),
     },
 )
 

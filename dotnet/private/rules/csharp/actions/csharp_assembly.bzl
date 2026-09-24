@@ -410,7 +410,9 @@ def AssemblyAction(
         wpf_resources = [],
         implicit_usings = False,
         global_usings = [],
-        excluded_global_usings = []):
+        excluded_global_usings = [],
+        generated_files_dir = "",
+        generated_build_properties = {}):
     """Creates the actions that compile a C# assembly.
 
     The arguments map onto the [C# compiler options](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/).
@@ -479,6 +481,8 @@ def AssemblyAction(
         implicit_usings: Whether to generate the .NET SDK's implicit `global using` directives.
         global_usings: Additional namespaces to emit as `global using` directives.
         excluded_global_usings: Namespaces to exclude from the generated `global using` directives.
+        generated_files_dir: Directory name next to the assembly to capture side-channel source generator output (`IntermediateOutputPath`/`OutDir`), or "" for none.
+        generated_build_properties: Extra `build_property.<key> = <value>` entries written into the generated global analyzer config when `generated_files_dir` is set.
 
     Returns:
         The compile and runtime providers, and the static web assets the compile
@@ -625,11 +629,43 @@ def AssemblyAction(
     out_appsetting_files = copy_appsettings_to_dir(target_name, actions, is_windows, appsetting_files, out_dir)
     out_content_files = copy_content_to_dir(target_name, actions, is_windows, content_file_mappings, out_dir)
 
+    # Side-channel source generators (e.g. the VisualStudio.Extensibility JSON
+    # generator) write extra artifacts (extension.json / extension.vsixmanifest)
+    # directly to disk at the MSBuild `IntermediateOutputPath` instead of emitting
+    # code via `AddSource`. Declare that path as a TreeArtifact output and feed the
+    # generator a synthesized global analyzer config so Bazel captures those files.
+    generated_files_out = None
+    generated_config = None
+    if generated_files_dir:
+        if internals_visible_to and not is_analyzer:
+            fail("generated_files_dir is not supported together with internals_visible_to " +
+                 "(that path compiles twice, which would race the side-channel generator's output).")
+        generated_files_out = actions.declare_directory("%s/%s" % (out_dir, generated_files_dir))
+        generated_config = actions.declare_file("%s/%s.generated.globalconfig" % (out_dir, generated_files_dir))
+        config_lines = [
+            "is_global = true",
+            "build_property.IntermediateOutputPath = %s/" % generated_files_out.path,
+            "build_property.OutDir = %s/" % generated_files_out.path,
+        ]
+        for k in sorted(generated_build_properties.keys()):
+            config_lines.append("build_property.%s = %s" % (k, generated_build_properties[k]))
+        actions.write(generated_config, "\n".join(config_lines) + "\n")
+
+        # Surface the generated TreeArtifact to consumers (e.g. the .vsix packaging
+        # rule) through this assembly's runtime `data`, which the return below emits
+        # verbatim on DotnetAssemblyRuntimeInfo. `data` is the only existing channel
+        # that flows to consumers without changing the (compile, runtime) tuple arity
+        # that build_library / build_binary unpack.
+        data = data + [generated_files_out]
+
     # The compiles.
     compilation = struct(
         actions = actions,
         compiler_wrapper = compiler_wrapper,
-        compiler_worker = compiler_worker,
+        # Side-channel generators write relative to the compiler's CWD using the
+        # unmapped `generated_files_out.path` in `.globalconfig`, so they cannot
+        # run inside `VBCSCompiler` (whose CWD is `Roslyn/bincore`) or path mapping.
+        compiler_worker = None if generated_files_dir else compiler_worker,
         toolchain = toolchain,
         label = label,
         target_name = target_name,
@@ -713,7 +749,8 @@ def AssemblyAction(
             compilation,
             srcs = srcs,
             analyzers_csharp = analyzer_inputs.analyzers_csharp,
-            analyzer_configs = analyzer_inputs.analyzer_configs,
+            analyzer_configs = analyzer_inputs.analyzer_configs + ([generated_config] if generated_config else []),
+            extra_outputs = [generated_files_out] if generated_files_out else [],
             out_dll = out_dll,
             out_ref = out_ref,
             out_pdb = out_pdb,
@@ -890,7 +927,7 @@ def _temporary_compilation(compilation):
         "resx_neutral_resources": [],
     }))
 
-def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, out_ref, out_pdb = None, out_xml = None, xaml = None):
+def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, out_ref, out_pdb = None, out_xml = None, xaml = None, extra_outputs = []):
     """Runs csc once, to `out_dll` and its reference assembly, or with no `out_dll` to a `/refonly` `out_ref`.
 
     Args:
@@ -903,6 +940,7 @@ def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, 
         out_pdb: The symbols, beside `out_dll`.
         out_xml: The XML documentation, or None.
         xaml: What compiling XAML produced, from `_xaml`, or None.
+        extra_outputs: Additional declared output files/directories written by analyzers/generators.
     """
     c = compilation
 
@@ -961,6 +999,11 @@ def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, 
     if out_xml != None:
         args.add(out_xml, format = "/doc:\"%s\"")
         outputs.append(out_xml)
+
+    # Extra declared outputs (e.g. a TreeArtifact directory that a side-channel
+    # source generator writes into). csc receives their location via the injected
+    # global analyzer config, so nothing is added to the args here.
+    outputs = outputs + extra_outputs
 
     # csc resolves a duplicate assembly identity by order, so refs must come
     # before the framework files.

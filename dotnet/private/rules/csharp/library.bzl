@@ -78,6 +78,8 @@ def _compile_action(ctx, tfm, toolchain):
         enable_net_analyzers = resolve_enable_net_analyzers(ctx),
         enforce_code_style_in_build = resolve_enforce_code_style_in_build(ctx),
         analysis_mode = ctx.attr.analysis_mode,
+        generated_files_dir = ctx.attr.generated_files_dir,
+        generated_build_properties = ctx.attr.generated_build_properties,
         is_analyzer = ctx.attr.is_analyzer,
         is_language_specific_analyzer = ctx.attr.is_language_specific_analyzer,
         analyzer_configs = ctx.files.analyzer_configs,
