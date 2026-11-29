@@ -97,6 +97,18 @@ bool_flag(
     visibility = ["//visibility:public"],
 )
 
+# Whether C# compilations run diagnostic analyzers during the build (the
+# default), matching MSBuild's `RunAnalyzersDuringBuild`. When false, source
+# generators still run, while pure diagnostic analyzers are omitted and
+# `/skipanalyzers+` is passed to `csc`. Individual targets can override this
+# with `run_analyzers_during_build`.
+bool_flag(
+    name = "run_analyzers_during_build",
+    build_setting_default = True,
+    scope = "universal",
+    visibility = ["//visibility:public"],
+)
+
 # Whether every .NET process the rules start, compilers, tools, binaries and
 # tests alike, runs in globalization-invariant mode. A binary, test or tool
 # keeps a DOTNET_SYSTEM_GLOBALIZATION_INVARIANT already in its environment, such

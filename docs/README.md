@@ -635,6 +635,23 @@ The workers also run as persistent workers on remote executors that support them
 build --experimental_remote_mark_tool_inputs
 ```
 
+## Skipping diagnostic analyzers during builds
+
+To skip diagnostic analyzers during C# compilation while still running Roslyn
+source generators (matching MSBuild's
+`<RunAnalyzersDuringBuild>false</RunAnalyzersDuringBuild>`), set
+`run_analyzers_during_build = "false"` on a target or globally in `.bazelrc`:
+
+```
+build --@rules_dotnet//dotnet/settings:run_analyzers_during_build=false
+```
+
+NuGet and targeting-pack analyzer assemblies are classified automatically so
+pure diagnostic analyzers are omitted from generator-only compilations.
+Workspace-built `csharp_library` analyzers can set `is_source_generator =
+"true"` (for source generators) or `is_source_generator = "false"` (for pure
+diagnostic analyzers).
+
 ## Path mapping
 
 The compile actions support

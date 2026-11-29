@@ -393,6 +393,15 @@ CSHARP_COMMON_ATTRS = dicts.add(
             mandatory = False,
             default = True,
         ),
+        "run_analyzers_during_build": attr.string(
+            doc = """Whether the C# compiler runs diagnostic analyzers during the build, matching MSBuild's `RunAnalyzersDuringBuild`.
+
+            When `"false"`, source generators still run, while pure diagnostic analyzers are omitted
+            and `/skipanalyzers+` is passed to `csc`. `"default"` takes
+            `//dotnet/settings:run_analyzers_during_build`, which is true unless set.""",
+            default = "default",
+            values = ["default", "true", "false"],
+        ),
         "enable_net_analyzers": attr.string(
             doc = """Run the .NET SDK's built-in code quality analyzers (`CAxxxx`), matching MSBuild's `EnableNETAnalyzers`.
 
@@ -457,6 +466,10 @@ CSHARP_COMMON_ATTRS = dicts.add(
             doc = "The default for `enforce_code_style_in_build`.",
             default = "//dotnet/settings:enforce_code_style_in_build",
         ),
+        "_run_analyzers_during_build": attr.label(
+            doc = "The default for `run_analyzers_during_build`.",
+            default = "//dotnet/settings:run_analyzers_during_build",
+        ),
         "interceptors_namespaces": attr.string_list(
             doc = """List of namespaces that are allowed to contain interceptors.
 
@@ -512,6 +525,18 @@ CSHARP_LIBRARY_COMMON_ATTRS = dicts.add(
             doc = "Whether this library is an analyzer or source generator for C# only. Set it for a " +
                   "source generator.",
             default = False,
+        ),
+        "is_source_generator": attr.string(
+            doc = """Whether a C# analyzer target contains a Roslyn source generator (`[Generator]`).
+
+            `"true"` marks the library as a C# source generator (implying `is_analyzer = True` and
+            `is_language_specific_analyzer = True`), so it runs in `/refonly` and generator-only
+            compilations. `"false"` marks an analyzer library as diagnostic-only, omitting it from
+            `/refonly` and `run_analyzers_during_build = "false"` compilations. `"default"` preserves
+            existing behavior by treating `is_language_specific_analyzer = True` libraries as potential
+            C# source generators.""",
+            default = "default",
+            values = ["default", "true", "false"],
         ),
         "analyzer_runtime_deps": attr.label_list(
             doc = """Only for an analyzer or source generator: the NuGet packages it loads

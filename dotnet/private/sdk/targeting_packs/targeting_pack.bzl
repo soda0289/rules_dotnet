@@ -45,6 +45,8 @@ def _targeting_pack_impl(ctx):
     analyzers_csharp = []
     analyzers_fsharp = []
     analyzers_vb = []
+    generators = []
+    generators_csharp = []
     compile_data = []
 
     for (compile_info, nuget_info) in zip(compile_infos, nuget_infos):
@@ -76,6 +78,8 @@ def _targeting_pack_impl(ctx):
         analyzers_csharp.extend(_narrow_analyzers(compile_info.analyzers_csharp, nuget_info, profiles))
         analyzers_fsharp.extend(_narrow_analyzers(compile_info.analyzers_fsharp, nuget_info, profiles))
         analyzers_vb.extend(_narrow_analyzers(compile_info.analyzers_vb, nuget_info, profiles))
+        generators.extend(_narrow_analyzers(compile_info.generators, nuget_info, profiles))
+        generators_csharp.extend(_narrow_analyzers(compile_info.generators_csharp, nuget_info, profiles))
         compile_data.extend(compile_info.compile_data)
 
     # Resolved once here so that every target that does not narrow the pack
@@ -97,6 +101,8 @@ def _targeting_pack_impl(ctx):
         analyzers_csharp = analyzers_csharp,
         analyzers_fsharp = analyzers_fsharp,
         analyzers_vb = analyzers_vb,
+        generators = generators,
+        generators_csharp = generators_csharp,
         compile_data = compile_data,
     )]
 

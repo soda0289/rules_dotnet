@@ -255,6 +255,11 @@ def resolve_enable_net_analyzers(ctx):
 def resolve_enforce_code_style_in_build(ctx):
     return resolve_tristate(ctx.attr.enforce_code_style_in_build, ctx.attr._enforce_code_style_in_build[BuildSettingInfo].value)
 
+def resolve_run_analyzers_during_build(ctx):
+    if not hasattr(ctx.attr, "_run_analyzers_during_build"):
+        return True
+    return resolve_tristate(ctx.attr.run_analyzers_during_build, ctx.attr._run_analyzers_during_build[BuildSettingInfo].value)
+
 # Assemblies that must not be handed to the compiler or PresentationBuildTasks as references.
 # See https://github.com/bazel-contrib/rules_dotnet/issues/405
 _UNREFERENCEABLE_ASSEMBLIES = ("System.EnterpriseServices.Thunk.dll", "System.EnterpriseServices.Wrapper.dll")
@@ -393,7 +398,14 @@ def _pack_reference_assemblies(pack, superseded):
             files.append(entry["file"])
     return depset(files)
 
-_ANALYZER_FIELDS = ["analyzers", "analyzers_csharp", "analyzers_fsharp", "analyzers_vb"]
+_ANALYZER_FIELDS = [
+    "analyzers",
+    "analyzers_csharp",
+    "analyzers_fsharp",
+    "analyzers_vb",
+    "generators",
+    "generators_csharp",
+]
 
 def collect_compile_info(name, deps, targeting_pack, exports, strict_deps):
     """Collects what a compilation references from its dependencies and targeting pack.
@@ -409,7 +421,8 @@ def collect_compile_info(name, deps, targeting_pack, exports, strict_deps):
         A tuple of: the reference assemblies to compile against; the public
         reference closure for `transitive_refs`; the common, C#, F# and VB
         analyzers; the compile data; the targeting pack's reference assemblies;
-        the reference assemblies of `exports`; and `transitive_internals`.
+        the reference assemblies of `exports`; `transitive_internals`; and the
+        common and C# source generators.
     """
     pack = targeting_pack[DotnetTargetingPackInfo] if targeting_pack else None
     superseded = {}
@@ -492,6 +505,8 @@ def collect_compile_info(name, deps, targeting_pack, exports, strict_deps):
         _pack_reference_assemblies(pack, superseded),
         exports_files,
         depset(direct_internals, transitive = [] if strict_deps else deps_internals),
+        _resolve_analyzers(direct_analyzers["generators"], transitive_analyzers["generators"]),
+        _resolve_analyzers(direct_analyzers["generators_csharp"], transitive_analyzers["generators_csharp"]),
     )
 
 def collect_transitive_runfiles(ctx, assembly_runtime_info, deps):

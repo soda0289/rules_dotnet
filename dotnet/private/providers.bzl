@@ -12,6 +12,8 @@ DotnetAssemblyCompileInfo = provider(
         "analyzers_csharp": "list[File]: C# analyzer dlls",
         "analyzers_fsharp": "list[File]: F# analyzer dlls",
         "analyzers_vb": "list[File]: VB analyzer dlls",
+        "generators": "list[File]: Common language source generator dlls (and companion assemblies).",
+        "generators_csharp": "list[File]: C# source generator dlls (and companion assemblies).",
         "internals_visible_to": "list[string]: The assemblies that compile against `irefs` rather than `refs`.",
         "compile_data": "list[File]: Compile data files",
         "exports": "list[File]: The reference assemblies of the target's `exports`, which its dependents compile against as if they were their own dependencies.",
@@ -22,6 +24,8 @@ DotnetAssemblyCompileInfo = provider(
         "transitive_analyzers_csharp": "depset[File]: Transitive C# analyzer dlls. Only used when strict deps are off.",
         "transitive_analyzers_fsharp": "depset[File]: Transitive F# analyzer dlls. Only used when strict deps are off.",
         "transitive_analyzers_vb": "depset[File]: Transitive VB analyzer dlls. Only used when strict deps are off.",
+        "transitive_generators": "depset[File]: Transitive common language source generator dlls. Only used when strict deps are off.",
+        "transitive_generators_csharp": "depset[File]: Transitive C# source generator dlls. Only used when strict deps are off.",
     },
 )
 
@@ -185,6 +189,8 @@ DotnetTargetingPackInfo = provider(
         "analyzers_csharp": "list[File]: The merged C# analyzers of every pack.",
         "analyzers_fsharp": "list[File]: The merged F# analyzers of every pack.",
         "analyzers_vb": "list[File]: The merged VB analyzers of every pack.",
+        "generators": "list[File]: The merged common language source generators of every pack.",
+        "generators_csharp": "list[File]: The merged C# source generators of every pack.",
         "compile_data": "list[File]: The merged compile data of every pack.",
         "nuget_infos": "list[NuGetInfo]: The NuGet infos of the assemblies in the targeting pack",
     },

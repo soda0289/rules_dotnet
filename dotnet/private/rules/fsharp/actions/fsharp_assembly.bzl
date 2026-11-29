@@ -231,6 +231,8 @@ def AssemblyAction(
         framework_files,
         exports_files,
         transitive_internals,
+        generators,
+        generators_csharp,
     ) = collect_compile_info(
         assembly_name,
         deps,
@@ -336,6 +338,8 @@ def AssemblyAction(
         analyzers_csharp = [],
         analyzers_fsharp = [],
         analyzers_vb = [],
+        generators = [],
+        generators_csharp = [],
         internals_visible_to = internals_visible_to or [],
         compile_data = compile_data,
         exports = exports_files,
@@ -345,6 +349,8 @@ def AssemblyAction(
         transitive_analyzers_csharp = analyzers_csharp,
         transitive_analyzers_fsharp = analyzers_fsharp,
         transitive_analyzers_vb = analyzers_vb,
+        transitive_generators = generators,
+        transitive_generators_csharp = generators_csharp,
         transitive_compile_data = transitive_compile_data,
     ), DotnetAssemblyRuntimeInfo(
         name = assembly_name,

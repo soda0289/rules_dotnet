@@ -42,6 +42,8 @@ def _import_library(ctx):
         _framework_files,
         _exports,
         transitive_internals,
+        generators,
+        generators_csharp,
     ) = collect_compile_info(
         ctx.label.name,
         ctx.attr.deps,
@@ -61,6 +63,9 @@ def _import_library(ctx):
         portable_assets = ctx.attr.portable_assets[NuGetPortableAssetsInfo] if ctx.attr.portable_assets else None,
     )
 
+    own_generators = ctx.files.generators if ctx.attr.has_generator_groups else ctx.files.analyzers
+    own_generators_csharp = ctx.files.generators_csharp if ctx.attr.has_generator_groups else ctx.files.analyzers_csharp
+
     dotnet_assembly_compile_info = DotnetAssemblyCompileInfo(
         name = ctx.attr.library_name,
         version = ctx.attr.version,
@@ -72,6 +77,8 @@ def _import_library(ctx):
         analyzers_csharp = ctx.files.analyzers_csharp,
         analyzers_fsharp = ctx.files.analyzers_fsharp,
         analyzers_vb = ctx.files.analyzers_vb,
+        generators = own_generators,
+        generators_csharp = own_generators_csharp,
         compile_data = ctx.files.typeproviders,
         exports = [],
         transitive_compile_data = depset([]),
@@ -81,6 +88,8 @@ def _import_library(ctx):
         transitive_analyzers_csharp = analyzers_csharp,
         transitive_analyzers_fsharp = analyzers_fsharp,
         transitive_analyzers_vb = analyzers_vb,
+        transitive_generators = generators,
+        transitive_generators_csharp = generators_csharp,
         internals_visible_to = [],
     )
 
@@ -189,6 +198,20 @@ Empty for `_content/<library_name>`, MSBuild's default.""",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
+        "generators": attr.label_list(
+            doc = "Source generators (and companion assemblies) for every language.",
+            allow_files = True,
+            allow_empty = True,
+        ),
+        "generators_csharp": attr.label_list(
+            doc = "Source generators (and companion assemblies) for C# only.",
+            allow_files = True,
+            allow_empty = True,
+        ),
+        "has_generator_groups": attr.bool(
+            doc = "Whether `generators` and `generators_csharp` were populated explicitly; otherwise `analyzers` and `analyzers_csharp` are assumed to be potential generators.",
+            default = False,
+        ),
         "refs": attr.label_list(
             doc = "The assemblies the compiler references.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
@@ -272,6 +295,8 @@ def _import_dll(ctx):
         analyzers_csharp = [],
         analyzers_fsharp = [],
         analyzers_vb = [],
+        generators = [],
+        generators_csharp = [],
         compile_data = [],
         exports = [],
         transitive_compile_data = depset([]),
@@ -281,6 +306,8 @@ def _import_dll(ctx):
         transitive_analyzers_csharp = depset([]),
         transitive_analyzers_fsharp = depset([]),
         transitive_analyzers_vb = depset([]),
+        transitive_generators = depset([]),
+        transitive_generators_csharp = depset([]),
         internals_visible_to = [],
     )
     assembly_runtime_info = DotnetAssemblyRuntimeInfo(

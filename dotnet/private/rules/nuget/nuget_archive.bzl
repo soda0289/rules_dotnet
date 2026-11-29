@@ -751,11 +751,72 @@ exports_files(glob(["**"]))
 
 """.format(Label("//dotnet/private/rules/nuget:nuget_archive.bzl"))
 
-def _render_build_file(groups, all_files, nupkg_name):
+def _is_codefix_dll(file):
+    return (
+        file.endswith(".CodeFixes.dll") or
+        ".CodeFixes." in file or
+        file.endswith(".fixes.dll") or
+        file.endswith("CodeFixProvider.dll")
+    )
+
+def _select_generators(ctx, groups, prefix):
+    """Classifies `analyzers/dotnet[/cs]` DLLs needed for source generation.
+
+    Packages with no `[Generator]`/`GeneratorAttribute` reference in any
+    `dotnet` or `dotnet/cs` analyzer DLL are pure diagnostic analyzers and keep
+    an empty generator set. Packages that contain at least one generator keep
+    their generator and companion runtime DLLs while dropping codefix DLLs (and,
+    in targeting packs, standalone `*.Analyzers.dll` diagnostic assemblies).
+    """
+    dotnet_files = groups.analyzers["dotnet"]
+    cs_files = groups.analyzers["dotnet/cs"]
+    if not dotnet_files and not cs_files:
+        return {"dotnet": [], "dotnet/cs": []}
+
+    is_gen = {}
+    any_gen = False
+    for f in dotnet_files + cs_files:
+        # In ECMA-335 metadata, TypeRef/TypeDef names in the #Strings heap are
+        # preceded and terminated by NUL bytes, distinguishing real [Generator]
+        # attributes from analyzers that mention ".GeneratorAttribute" in text.
+        has_gen = "\0GeneratorAttribute\0" in ctx.read(prefix + f)
+        is_gen[f] = has_gen
+        if has_gen:
+            any_gen = True
+
+    if not any_gen:
+        return {"dotnet": [], "dotnet/cs": []}
+
+    is_targeting_pack = groups.metadata["framework_list"] != None
+    dotnet_gens = [
+        f
+        for f in dotnet_files
+        if is_gen[f] or not _is_codefix_dll(f)
+    ]
+    if is_targeting_pack:
+        cs_gens = [
+            f
+            for f in cs_files
+            if is_gen[f] or (not f.endswith(".Analyzers.dll") and not _is_codefix_dll(f))
+        ]
+    else:
+        cs_gens = [
+            f
+            for f in cs_files
+            if is_gen[f] or not _is_codefix_dll(f)
+        ]
+
+    return {
+        "dotnet": dotnet_gens,
+        "dotnet/cs": cs_gens,
+    }
+
+def _render_build_file(groups, generators, all_files, nupkg_name):
     """Renders the BUILD file that exposes each group of a package's files.
 
     Args:
       groups: The package's files, from `_group_package_files`.
+      generators: The classified source generator files, from `_select_generators`.
       all_files: Every file in the package.
       nupkg_name: The name of the `.nupkg` in the package.
 
@@ -788,6 +849,8 @@ def _render_build_file(groups, all_files, nupkg_name):
         _filegroup("analyzers_csharp", groups.analyzers["dotnet/cs"]),
         _filegroup("analyzers_fsharp", groups.analyzers["dotnet/fs"]),
         _filegroup("analyzers_vb", groups.analyzers["dotnet/vb"]),
+        _filegroup("generators", generators["dotnet"]),
+        _filegroup("generators_csharp", generators["dotnet/cs"]),
         _filegroup("data", []),
         "rid_filegroup(\"native\", %s)" % _file_dict(groups.native) if groups.native else _filegroup("native", []),
         _create_portable_assets(groups),
@@ -814,9 +877,10 @@ def _write_repository(ctx, id, nupkg_name, all_files, prefix = ""):
         repository root. Several packages can then share one repository.
     """
     groups = _group_package_files(id, all_files)
+    generators = _select_generators(ctx, groups, prefix)
 
     _write_package_info(ctx, groups, prefix)
-    ctx.file(prefix + "BUILD.bazel", _render_build_file(groups, all_files, nupkg_name))
+    ctx.file(prefix + "BUILD.bazel", _render_build_file(groups, generators, all_files, nupkg_name))
 
 def _auth(netrc, urls):
     return use_netrc(netrc, urls, {

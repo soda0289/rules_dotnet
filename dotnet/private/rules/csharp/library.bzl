@@ -12,6 +12,7 @@ load(
     "is_debug",
     "resolve_enable_net_analyzers",
     "resolve_enforce_code_style_in_build",
+    "resolve_run_analyzers_during_build",
     "targets_windows",
 )
 load("//dotnet/private/rules/common:attrs.bzl", "CSHARP_LIBRARY_COMMON_ATTRS")
@@ -75,11 +76,13 @@ def _compile_action(ctx, tfm, toolchain):
         global_usings = ctx.attr.global_usings,
         excluded_global_usings = ctx.attr.excluded_global_usings,
         run_analyzers = ctx.attr.run_analyzers,
+        run_analyzers_during_build = resolve_run_analyzers_during_build(ctx),
         enable_net_analyzers = resolve_enable_net_analyzers(ctx),
         enforce_code_style_in_build = resolve_enforce_code_style_in_build(ctx),
         analysis_mode = ctx.attr.analysis_mode,
         is_analyzer = ctx.attr.is_analyzer,
         is_language_specific_analyzer = ctx.attr.is_language_specific_analyzer,
+        is_source_generator = ctx.attr.is_source_generator,
         analyzer_configs = ctx.files.analyzer_configs,
         compiler_options = ctx.attr.compiler_options,
         interceptors_namespaces = ctx.attr.interceptors_namespaces,

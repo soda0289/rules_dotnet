@@ -217,8 +217,11 @@ def _analyzer_inputs(
         project_sdk,
         analyzers,
         analyzers_csharp,
+        generators,
+        generators_csharp,
         analyzer_configs,
         run_analyzers,
+        run_analyzers_during_build,
         enable_net_analyzers,
         enforce_code_style_in_build,
         analysis_mode,
@@ -227,7 +230,7 @@ def _analyzer_inputs(
         enable_request_delegate_generator,
         enable_configuration_binding_generator,
         interceptors_namespaces):
-    """Resolves the analyzers, analyzer configs and interceptors namespaces of a compile, as MSBuild does.
+    """Resolves the analyzers, source generators, analyzer configs and interceptors namespaces of a compile, as MSBuild does.
 
     Args:
         toolchain: The resolved .NET toolchain.
@@ -235,8 +238,11 @@ def _analyzer_inputs(
         project_sdk: The project SDK named on the target.
         analyzers: The language-agnostic analyzers the dependencies bring.
         analyzers_csharp: The C# analyzers the dependencies bring.
+        generators: The language-agnostic source generators the dependencies bring.
+        generators_csharp: The C# source generators the dependencies bring.
         analyzer_configs: The target's `analyzer_configs`.
         run_analyzers: The target's `run_analyzers`.
+        run_analyzers_during_build: Whether diagnostic analyzers run during the build.
         enable_net_analyzers: Whether to run the SDK's code quality analyzers.
         enforce_code_style_in_build: Whether to run the SDK's code style analyzers.
         analysis_mode: The target's `analysis_mode`.
@@ -247,19 +253,21 @@ def _analyzer_inputs(
         interceptors_namespaces: The target's `interceptors_namespaces`.
 
     Returns:
-        A struct of the `analyzers`, `analyzers_csharp` and `analyzer_configs` of
-        the compile, the `ref_only_analyzers_csharp` and `ref_only_analyzer_configs`
-        of a `/refonly` compile, and the `interceptors_namespaces` to allow.
+        A struct of the `analyzers`, `analyzers_csharp`, `analyzer_configs` and
+        `skip_analyzers` of the compile, the `ref_only_analyzers`,
+        `ref_only_analyzers_csharp` and `ref_only_analyzer_configs` of a
+        `/refonly` or temporary XAML compile, and the `interceptors_namespaces`
+        to allow.
     """
     sdk_analyzers = sdk_analyzer_compile_inputs(
         toolchain = toolchain,
         target_framework = target_framework,
         project_sdk = project_sdk,
-        enable_net_analyzers = run_analyzers and enable_net_analyzers,
-        enforce_code_style_in_build = run_analyzers and enforce_code_style_in_build,
+        enable_net_analyzers = run_analyzers and run_analyzers_during_build and enable_net_analyzers,
+        enforce_code_style_in_build = run_analyzers and run_analyzers_during_build and enforce_code_style_in_build,
         analysis_mode = analysis_mode,
     )
-    generators = _off_by_default_generators(
+    off_by_default = _off_by_default_generators(
         project_sdk,
         target_framework,
         publish_trimmed,
@@ -268,19 +276,31 @@ def _analyzer_inputs(
     )
 
     # Only this compilation drops them; the providers keep them for dependents.
-    excluded = {dll: None for dll in excluded_analyzers + generators.excluded}
+    excluded = {dll: None for dll in excluded_analyzers + off_by_default.excluded}
+
+    full_analyzers = _without_analyzers(analyzers, excluded)
+    full_analyzers_csharp = _without_analyzers(depset(sdk_analyzers.analyzers, transitive = [analyzers_csharp]), excluded)
+
+    # The SDK's configs come first, so that `analyzer_configs` override their severities.
+    full_analyzer_configs = sdk_analyzers.analyzer_configs + analyzer_configs
+
+    # A `/refonly` or `run_analyzers_during_build = "false"` compile runs source
+    # generators while omitting pure diagnostic analyzers.
+    ref_only_analyzers = _without_analyzers(generators, excluded)
+    ref_only_analyzers_csharp = _without_analyzers(generators_csharp, excluded)
+    ref_only_analyzer_configs = analyzer_configs
 
     return struct(
-        analyzers = _without_analyzers(analyzers, excluded),
-        analyzers_csharp = _without_analyzers(depset(sdk_analyzers.analyzers, transitive = [analyzers_csharp]), excluded),
-        # The SDK's configs come first, so that `analyzer_configs` override their severities.
-        analyzer_configs = sdk_analyzers.analyzer_configs + analyzer_configs,
-        # A `/refonly` compile reports no diagnostics, so it skips the SDK's analyzers.
-        ref_only_analyzers_csharp = _without_analyzers(analyzers_csharp, excluded),
-        ref_only_analyzer_configs = analyzer_configs,
+        analyzers = full_analyzers if run_analyzers_during_build else ref_only_analyzers,
+        analyzers_csharp = full_analyzers_csharp if run_analyzers_during_build else ref_only_analyzers_csharp,
+        analyzer_configs = full_analyzer_configs if run_analyzers_during_build else ref_only_analyzer_configs,
+        skip_analyzers = not run_analyzers_during_build,
+        ref_only_analyzers = ref_only_analyzers,
+        ref_only_analyzers_csharp = ref_only_analyzers_csharp,
+        ref_only_analyzer_configs = ref_only_analyzer_configs,
         interceptors_namespaces = {
             namespace: None
-            for namespace in interceptors_namespaces + generators.interceptors_namespaces
+            for namespace in interceptors_namespaces + off_by_default.interceptors_namespaces
         }.keys(),
     )
 
@@ -410,7 +430,9 @@ def AssemblyAction(
         wpf_resources = [],
         implicit_usings = False,
         global_usings = [],
-        excluded_global_usings = []):
+        excluded_global_usings = [],
+        run_analyzers_during_build = True,
+        is_source_generator = "default"):
     """Creates the actions that compile a C# assembly.
 
     The arguments map onto the [C# compiler options](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/).
@@ -479,11 +501,16 @@ def AssemblyAction(
         implicit_usings: Whether to generate the .NET SDK's implicit `global using` directives.
         global_usings: Additional namespaces to emit as `global using` directives.
         excluded_global_usings: Namespaces to exclude from the generated `global using` directives.
+        run_analyzers_during_build: Whether to run diagnostic analyzers during compilation; source generators still run when False if `run_analyzers` is True.
+        is_source_generator: Whether an analyzer target contains Roslyn source generators (`"default"`, `"true"`, or `"false"`).
 
     Returns:
         The compile and runtime providers, and the static web assets the compile
         generated.
     """
+    if is_source_generator == "true":
+        is_analyzer = True
+        is_language_specific_analyzer = True
     is_any_analyzer = is_analyzer or is_language_specific_analyzer
     if is_any_analyzer and target_framework != "netstandard2.0":
         fail("Analyzers must have `target_frameworks = [\"netstandard2.0\"]`.")
@@ -514,6 +541,8 @@ def AssemblyAction(
         framework_files,
         exports_files,
         transitive_internals,
+        generators,
+        generators_csharp,
     ) = collect_compile_info(
         assembly_name,
         compile_deps,
@@ -529,8 +558,11 @@ def AssemblyAction(
         project_sdk = project_sdk,
         analyzers = analyzers,
         analyzers_csharp = analyzers_csharp,
+        generators = generators,
+        generators_csharp = generators_csharp,
         analyzer_configs = analyzer_configs,
         run_analyzers = run_analyzers,
+        run_analyzers_during_build = run_analyzers_during_build,
         enable_net_analyzers = enable_net_analyzers,
         enforce_code_style_in_build = enforce_code_style_in_build,
         analysis_mode = analysis_mode,
@@ -652,7 +684,6 @@ def AssemblyAction(
         framework_files = framework_files,
         razor = razor,
         run_analyzers = run_analyzers,
-        analyzers = analyzer_inputs.analyzers,
         additionalfiles = additionalfiles,
         resources = resources,
         resx_neutral_resources = resx_neutral_resources,
@@ -691,8 +722,10 @@ def AssemblyAction(
         _compile(
             compilation,
             srcs = srcs + [internals_visible_to_cs],
+            analyzers = analyzer_inputs.analyzers,
             analyzers_csharp = analyzer_inputs.analyzers_csharp,
             analyzer_configs = analyzer_inputs.analyzer_configs,
+            skip_analyzers = analyzer_inputs.skip_analyzers,
             out_dll = out_dll,
             out_ref = out_iref,
             out_pdb = out_pdb,
@@ -702,8 +735,10 @@ def AssemblyAction(
         _compile(
             compilation,
             srcs = srcs,
+            analyzers = analyzer_inputs.ref_only_analyzers,
             analyzers_csharp = analyzer_inputs.ref_only_analyzers_csharp,
             analyzer_configs = analyzer_inputs.ref_only_analyzer_configs,
+            skip_analyzers = True,
             out_dll = None,
             out_ref = out_ref,
             xaml = xaml,
@@ -712,8 +747,10 @@ def AssemblyAction(
         _compile(
             compilation,
             srcs = srcs,
+            analyzers = analyzer_inputs.analyzers,
             analyzers_csharp = analyzer_inputs.analyzers_csharp,
             analyzer_configs = analyzer_inputs.analyzer_configs,
+            skip_analyzers = analyzer_inputs.skip_analyzers,
             out_dll = out_dll,
             out_ref = out_ref,
             out_pdb = out_pdb,
@@ -724,6 +761,9 @@ def AssemblyAction(
     # The providers.
     # TODO: Ensure that all the analyzer DLLs also target netstandard2.0.
     analyzer_assemblies = [out_dll] + _collect_analyzer_dependencies(compile_deps, analyzer_runtime_deps) if is_any_analyzer else []
+    own_generators_csharp = (
+        analyzer_assemblies if (is_source_generator == "true" or (is_source_generator == "default" and is_language_specific_analyzer)) else []
+    )
 
     generated_web_assets = []
     if scoped_css:
@@ -744,6 +784,8 @@ def AssemblyAction(
         analyzers_csharp = analyzer_assemblies if is_language_specific_analyzer else [],
         analyzers_fsharp = [],
         analyzers_vb = [],
+        generators = [],
+        generators_csharp = own_generators_csharp,
         internals_visible_to = internals_visible_to or [],
         compile_data = compile_data,
         exports = exports_files,
@@ -753,6 +795,8 @@ def AssemblyAction(
         transitive_analyzers_csharp = analyzers_csharp,
         transitive_analyzers_fsharp = analyzers_fsharp,
         transitive_analyzers_vb = analyzers_vb,
+        transitive_generators = generators,
+        transitive_generators_csharp = generators_csharp,
         transitive_compile_data = transitive_compile_data,
     ), DotnetAssemblyRuntimeInfo(
         name = assembly_name,
@@ -848,10 +892,12 @@ def _xaml(compilation, *, partitioned, srcs, analyzer_inputs, frameworks, wpf_re
     _compile(
         _temporary_compilation(c),
         srcs = srcs,
-        # As in the ref-only compile: no diagnostics, so no SDK analyzers, but
-        # source generators still run.
+        # As in the ref-only compile: no diagnostics, so only source generators
+        # run.
+        analyzers = analyzer_inputs.ref_only_analyzers,
         analyzers_csharp = analyzer_inputs.ref_only_analyzers_csharp,
         analyzer_configs = analyzer_inputs.ref_only_analyzer_configs,
+        skip_analyzers = True,
         out_dll = temporary,
         out_ref = c.actions.declare_file("{}/ref/{}.dll".format(temporary_dir, assembly_name)),
         out_pdb = c.actions.declare_file("{}/{}.pdb".format(temporary_dir, assembly_name)),
@@ -890,19 +936,33 @@ def _temporary_compilation(compilation):
         "resx_neutral_resources": [],
     }))
 
-def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, out_ref, out_pdb = None, out_xml = None, xaml = None):
+def _compile(
+        compilation,
+        *,
+        srcs,
+        analyzers,
+        analyzers_csharp,
+        analyzer_configs,
+        out_dll,
+        out_ref,
+        out_pdb = None,
+        out_xml = None,
+        xaml = None,
+        skip_analyzers = False):
     """Runs csc once, to `out_dll` and its reference assembly, or with no `out_dll` to a `/refonly` `out_ref`.
 
     Args:
         compilation: The settings every compile of the target shares, from `AssemblyAction`.
         srcs: The .cs files to compile.
-        analyzers_csharp: The C#-specific analyzers to run.
+        analyzers: The language-agnostic analyzers/generators to pass to `csc`.
+        analyzers_csharp: The C#-specific analyzers/generators to pass to `csc`.
         analyzer_configs: The analyzer config files.
         out_dll: The assembly, or None for a `/refonly` compile.
         out_ref: The reference assembly.
         out_pdb: The symbols, beside `out_dll`.
         out_xml: The XML documentation, or None.
         xaml: What compiling XAML produced, from `_xaml`, or None.
+        skip_analyzers: Whether to pass `/skipanalyzers+` so Roslyn skips diagnostic analyzers while still running source generators.
     """
     c = compilation
 
@@ -979,12 +1039,14 @@ def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, 
         direct_inputs += c.razor.analyzers + c.razor.additionalfiles + c.razor.configs
 
     if c.run_analyzers:
-        args.add_all(c.analyzers, format_each = "/analyzer:\"%s\"")
+        if skip_analyzers:
+            args.add("/skipanalyzers+")
+        args.add_all(analyzers, format_each = "/analyzer:\"%s\"")
         args.add_all(analyzers_csharp, format_each = "/analyzer:\"%s\"")
         args.add_all(c.additionalfiles, format_each = "/additionalfile:\"%s\"")
         args.add_all(analyzer_configs, format_each = "/analyzerconfig:\"%s\"")
         direct_inputs += c.additionalfiles + analyzer_configs
-        transitive_inputs += [c.analyzers, analyzers_csharp]
+        transitive_inputs += [analyzers, analyzers_csharp]
 
     args.add_all(srcs, format_each = "\"%s\"")
 
