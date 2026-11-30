@@ -1,5 +1,5 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load(":tests.bzl", "coverage_test_suite")
+load(":tests.bzl", "coverage_test_suite", "fake_dotnet_coverage_tool")
 
 # A stand-in for a real coverlet.console target. These tests only ever resolve it
 # at analysis time, so it needs to satisfy the "exactly one DLL" half of the
@@ -7,6 +7,11 @@ load(":tests.bzl", "coverage_test_suite")
 filegroup(
     name = "fake_coverage_tool",
     srcs = ["fake_coverage_tool.dll"],
+)
+
+fake_dotnet_coverage_tool(
+    name = "fake_dotnet_tool",
+    dll = "fake_coverage_tool.dll",
 )
 
 coverage_test_suite(name = "coverage_test_suite")
@@ -17,6 +22,7 @@ bzl_library(
     visibility = ["//dotnet:__subpackages__"],
     deps = [
         "//dotnet:defs",
+        "//dotnet/private/rules/nuget:dotnet_tool",
         "@bazel_skylib//lib:unittest",
     ],
 )

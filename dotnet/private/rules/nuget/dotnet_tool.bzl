@@ -7,7 +7,7 @@ DotnetToolEntrypointInfo = provider(
     doc = "The managed entry point of a .Net tool, for callers that need to run it " +
           "without going through the generated launcher script.",
     fields = {
-        "entrypoint": "string: The rlocation path of the tool's entry point DLL",
+        "entrypoint": "File: The tool's entry point DLL",
     },
 )
 
@@ -18,7 +18,7 @@ DotnetToolInfo = provider(
     },
 )
 
-def _tool_executable(ctx, files, entrypoint):
+def _tool_executable(files, entrypoint):
     """Finds the assembly a tool's settings file names.
 
     `entrypoint` is a bare file name, resolved against the folder holding the
@@ -27,12 +27,11 @@ def _tool_executable(ctx, files, entrypoint):
     shipped, which is not always the one the tool resolved to.
 
     Args:
-      ctx: The rule context.
       files: The files the package ships for the resolved framework.
       entrypoint: The file name the settings file names.
 
     Returns:
-      The rlocation path of the entrypoint, or None when it is not shipped.
+      The entrypoint File, or None when it is not shipped.
     """
     directory = None
 
@@ -43,7 +42,7 @@ def _tool_executable(ctx, files, entrypoint):
 
     for file in files:
         if file.dirname == directory and file.basename == entrypoint:
-            return to_rlocation_path(ctx, file)
+            return file
 
     return None
 
@@ -69,7 +68,7 @@ def _dotnet_tool_impl(ctx):
     if filegroup == None:
         fail("Tool {} does not provide files for the target framework: {}".format(ctx.attr.name, framework))
 
-    executable = _tool_executable(ctx, filegroup[DefaultInfo].files.to_list(), entrypoint)
+    executable = _tool_executable(filegroup[DefaultInfo].files.to_list(), entrypoint)
     if executable == None:
         fail("Tool {} does not ship its entrypoint '{}' for the target framework: {}".format(ctx.attr.name, entrypoint, framework))
 
@@ -80,7 +79,7 @@ def _dotnet_tool_impl(ctx):
         output = launcher,
         substitutions = {
             "TEMPLATED_dotnet": to_rlocation_path(ctx, runtime.files_to_run.executable),
-            "TEMPLATED_executable": executable,
+            "TEMPLATED_executable": to_rlocation_path(ctx, executable),
             "TEMPLATED_environment": icu_launcher_environment(ctx, toolchain, is_windows),
         },
         is_executable = True,

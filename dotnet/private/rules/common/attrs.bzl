@@ -610,6 +610,9 @@ Defaults to an empty sentinel, meaning no coverage tool is configured and
         default = "//dotnet/private/coverage:coverage_launcher.bat.tpl",
         allow_single_file = True,
     ),
+    "_bash_runfiles": attr.label(
+        default = "@rules_shell//shell/runfiles",
+    ),
     "_lcov_merger": attr.label(
         doc = "Bazel's LCOV merger, run by collect_coverage.sh after the test exits",
         default = configuration_field(fragment = "coverage", name = "output_generator"),

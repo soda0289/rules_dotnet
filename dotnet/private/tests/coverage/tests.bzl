@@ -2,6 +2,18 @@
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("//dotnet:defs.bzl", "csharp_library", "csharp_nunit_test")
+load("//dotnet/private/rules/nuget:dotnet_tool.bzl", "DotnetToolEntrypointInfo")
+
+def _fake_dotnet_coverage_tool_impl(ctx):
+    return [
+        DefaultInfo(files = depset([ctx.file.dll])),
+        DotnetToolEntrypointInfo(entrypoint = ctx.file.dll),
+    ]
+
+fake_dotnet_coverage_tool = rule(
+    implementation = _fake_dotnet_coverage_tool_impl,
+    attrs = {"dll": attr.label(allow_single_file = True, mandatory = True)},
+)
 
 # Everything here has to be analysed as if `bazel coverage` were running, with a
 # coverage tool configured -- that is the only configuration in which the rules
@@ -167,6 +179,33 @@ def _no_coverage_test_impl(ctx):
 
 _no_coverage_test = analysistest.make(_no_coverage_test_impl)
 
+def _dotnet_tool_coverage_test_impl(ctx):
+    """A `dotnet_tool` coverage tool formats its `File` entrypoint as an rlocation path."""
+    env = analysistest.begin(ctx)
+    action = _manifest_action(env)
+
+    asserts.true(env, action != None, "expected an instrumentation manifest to be written")
+    if action == None:
+        return analysistest.end(env)
+
+    tool_lines = [line for line in action.content.split("\n") if line.startswith("T ")]
+    asserts.equals(env, 1, len(tool_lines), "expected one T entry, got {}".format(tool_lines))
+    asserts.true(
+        env,
+        tool_lines[0].endswith("/dotnet/private/tests/coverage/fake_coverage_tool.dll"),
+        "expected T entry to be an rlocation path ending in fake_coverage_tool.dll, got {}".format(tool_lines[0]),
+    )
+    return analysistest.end(env)
+
+_dotnet_tool_coverage_test = analysistest.make(
+    _dotnet_tool_coverage_test_impl,
+    config_settings = {
+        "//command_line_option:collect_code_coverage": True,
+        "//command_line_option:instrumentation_filter": ".*",
+        str(Label("//dotnet/settings:coverage_tool")): str(Label("//dotnet/private/tests/coverage:fake_dotnet_tool")),
+    },
+)
+
 # buildifier: disable=unnamed-macro
 def coverage_test_suite(name):
     """Test suite for coverage support.
@@ -217,6 +256,11 @@ def coverage_test_suite(name):
         target_under_test = ":coverage_test",
     )
 
+    _dotnet_tool_coverage_test(
+        name = "dotnet_tool_coverage_entrypoint_uses_rlocation_path",
+        target_under_test = ":coverage_test",
+    )
+
     native.test_suite(
         name = name,
         tests = [
@@ -224,5 +268,6 @@ def coverage_test_suite(name):
             ":instrumentation_manifest_lists_first_party_assemblies",
             ":instrumentation_manifest_respects_instrumentation_filter",
             ":no_manifest_without_coverage",
+            ":dotnet_tool_coverage_entrypoint_uses_rlocation_path",
         ],
     )

@@ -134,7 +134,7 @@ def _coverage_tool_invocation(ctx):
     # A dotnet_tool's launcher escapes the arguments it forwards, which corrupts
     # the coverage tool's --targetargs. Run its entry point directly instead.
     if DotnetToolEntrypointInfo in ctx.attr._coverage_tool:
-        return ctx.attr._coverage_tool[DotnetToolEntrypointInfo].entrypoint, "\"$dotnet\" exec \"$coverage_tool\"", True
+        return to_rlocation_path(ctx, ctx.attr._coverage_tool[DotnetToolEntrypointInfo].entrypoint), "\"$dotnet\" exec \"$coverage_tool\"", True
 
     tool = ctx.attr._coverage_tool[DefaultInfo]
 
