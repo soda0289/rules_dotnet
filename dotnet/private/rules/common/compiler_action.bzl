@@ -12,6 +12,7 @@ def run_compiler(
         compiler,
         compiler_wrapper,
         compiler_worker,
+        supports_path_mapping = True,
         args,
         inputs,
         outputs):
@@ -25,6 +26,8 @@ def run_compiler(
         compiler: The toolchain's compiler target, such as `toolchain.csharp_compiler`.
         compiler_wrapper: The script that runs the compiler when there is no worker.
         compiler_worker: The worker's `FilesToRunProvider`, or None.
+        supports_path_mapping: Whether the action's inputs and outputs are all
+            path-mapped by Bazel (False when `.globalconfig` embeds unmapped paths).
         args: The compiler's arguments, which always go into a response file.
         inputs: A depset of the files the compiler reads.
         outputs: The files the compiler writes.
@@ -40,16 +43,18 @@ def run_compiler(
         # runfiles reach the action without being listed as tools.
         executable = compiler_worker
         wrapper_arguments, wrapper_tools, icu_tools = [], [], []
-        execution_requirements = {
-            "requires-worker-protocol": "json",
-            "supports-path-mapping": "1",
-            "supports-workers": "1",
-        }
+        execution_requirements = dicts.add(
+            {
+                "requires-worker-protocol": "json",
+                "supports-workers": "1",
+            },
+            {"supports-path-mapping": "1"} if supports_path_mapping else {},
+        )
     else:
         executable = compiler_wrapper
         wrapper_arguments, icu_tools = icu_wrapper_arguments(actions, toolchain)
         wrapper_tools = [compiler_wrapper]
-        execution_requirements = {"supports-path-mapping": "1"}
+        execution_requirements = {"supports-path-mapping": "1"} if supports_path_mapping else {}
 
     host = toolchain.compiler_host.files_to_run.executable
     compiler_dll = compiler.files_to_run.executable

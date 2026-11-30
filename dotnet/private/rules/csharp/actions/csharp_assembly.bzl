@@ -666,6 +666,7 @@ def AssemblyAction(
         # unmapped `generated_files_out.path` in `.globalconfig`, so they cannot
         # run inside `VBCSCompiler` (whose CWD is `Roslyn/bincore`) or path mapping.
         compiler_worker = None if generated_files_dir else compiler_worker,
+        supports_path_mapping = not generated_files_dir,
         toolchain = toolchain,
         label = label,
         target_name = target_name,
@@ -1061,6 +1062,7 @@ def _compile(compilation, *, srcs, analyzers_csharp, analyzer_configs, out_dll, 
         compiler = c.toolchain.csharp_compiler,
         compiler_wrapper = c.compiler_wrapper,
         compiler_worker = c.compiler_worker,
+        supports_path_mapping = c.supports_path_mapping,
         args = args,
         inputs = depset(direct = direct_inputs, transitive = transitive_inputs),
         outputs = outputs,
