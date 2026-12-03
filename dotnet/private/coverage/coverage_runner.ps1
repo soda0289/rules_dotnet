@@ -40,12 +40,14 @@ function Resolve-Runfile([string] $rlocationPath) {
 
 # --- params -----------------------------------------------------------------
 # N <dotnet>  E <test dll>  T <tool>  X <0|1 needs dotnet exec>
-# A <extra tool arg>  F <file to stage>  D <staged dir for --include-directory>
+# A <extra tool arg>  F <file to stage>
+# R <uninstrumented runtime dll>  S <extra shared framework>
 $dotnetRl = $null; $testDllRl = $null; $toolRl = $null
 $needsDotnetExec = $false
 $extraArgs = New-Object System.Collections.Generic.List[string]
 $stageFiles = New-Object System.Collections.Generic.List[string]
-$includeDirs = New-Object System.Collections.Generic.List[string]
+$refFiles = New-Object System.Collections.Generic.List[string]
+$sharedFrameworks = New-Object System.Collections.Generic.List[string]
 
 foreach ($line in [System.IO.File]::ReadAllLines($Params)) {
     if ($line.Length -lt 2) { continue }
@@ -58,7 +60,8 @@ foreach ($line in [System.IO.File]::ReadAllLines($Params)) {
         'X' { $needsDotnetExec = ($value -eq '1') }
         'A' { $extraArgs.Add($value) }
         'F' { $stageFiles.Add($value) }
-        'D' { $includeDirs.Add($value) }
+        'R' { $refFiles.Add($value) }
+        'S' { $sharedFrameworks.Add($value) }
     }
 }
 
@@ -73,10 +76,11 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 
 # --- staging ----------------------------------------------------------------
 # The coverage tool rewrites assembly IL in place, so it must not be pointed at
-# the runfiles tree. Copy the assemblies into a private tree laid out by
-# rlocation path; --additionalprobingpath then makes the runtime prefer these
-# instrumented copies, because generate_depsjson() keys each dependency by its
-# rlocation path and CLI probe paths are consulted before runtimeconfig ones.
+# the runfiles tree. Copy each instrumented assembly and PDB flat into
+# $stage\<basename> (passed via a single --include-directory $stage so
+# Mono.Cecil's DefaultAssemblyResolver resolves sibling instrumented assemblies)
+# and hard-link it at $stage\<rlocation> so --additionalprobingpath makes the
+# runtime load the in-place-instrumented copies via the existing deps.json keys.
 $testTmpDir = $env:TEST_TMPDIR
 if ([string]::IsNullOrEmpty($testTmpDir)) { $testTmpDir = $env:TEMP }
 $stage = Join-Path $testTmpDir '_rules_dotnet_coverage_stage'
@@ -85,18 +89,108 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $staged = 0
 $stagedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+$stagedSimpleNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($rl in $stageFiles) {
     $src = Resolve-Runfile $rl
     if (-not (Test-Path -LiteralPath $src)) {
         throw "coverage: staged file '$rl' resolved to '$src', which does not exist"
     }
-    $dest = Join-Path $stage $rl
+    $fileName = [System.IO.Path]::GetFileName($rl)
+    $flat = Join-Path $stage $fileName
+    $dest = Join-Path $stage ($rl -replace '/', '\')
     New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-    Copy-Item -LiteralPath $src -Destination $dest -Force
+    Copy-Item -LiteralPath $src -Destination $flat -Force
     # Runfiles are often read-only; the tool rewrites the assembly in place.
-    Set-ItemProperty -LiteralPath $dest -Name IsReadOnly -Value $false
+    Set-ItemProperty -LiteralPath $flat -Name IsReadOnly -Value $false
+    if (-not [string]::Equals([System.IO.Path]::GetFullPath($flat), [System.IO.Path]::GetFullPath($dest), [System.StringComparison]::OrdinalIgnoreCase)) {
+        New-Item -ItemType HardLink -Path $dest -Target $flat | Out-Null
+    }
+    if ([System.IO.Path]::GetExtension($fileName).Equals('.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+        [void] $stagedSimpleNames.Add([System.IO.Path]::GetFileNameWithoutExtension($fileName))
+    }
     [void] $stagedSet.Add($rl)
     $staged++
+}
+
+function Compare-SemVerDir([string] $a, [string] $b) {
+    $pa = $a -split '[.-]'
+    $pb = $b -split '[.-]'
+    $n = [Math]::Max($pa.Length, $pb.Length)
+    for ($i = 0; $i -lt $n; $i++) {
+        $va = if ($i -lt $pa.Length) { $pa[$i] } else { '0' }
+        $vb = if ($i -lt $pb.Length) { $pb[$i] } else { '0' }
+        $ia = 0; $ib = 0
+        if ([int]::TryParse($va, [ref]$ia) -and [int]::TryParse($vb, [ref]$ib)) {
+            if ($ia -ne $ib) { return $ia.CompareTo($ib) }
+        } elseif ($va -ne $vb) {
+            return [string]::CompareOrdinal($va, $vb)
+        }
+    }
+    return 0
+}
+
+if ($staged -gt 0) {
+    # Synthesize $stage\coverage.deps.json for uninstrumented runtime dependencies
+    # (NuGet packages and --instrumentation_filter-excluded libraries) plus extra
+    # shared frameworks so Coverlet's NetstandardAwareAssemblyResolver can resolve
+    # cross-assembly metadata without copying those DLLs into $stage.
+    $refEntries = New-Object 'System.Collections.Generic.List[System.Collections.Generic.KeyValuePair[string,string]]'
+    $seenRefNames = New-Object 'System.Collections.Generic.HashSet[string]' ($stagedSimpleNames, [System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($rl in $refFiles) {
+        if (-not $runfiles.ContainsKey($rl)) { continue }
+        $refSrc = $runfiles[$rl]
+        if (-not (Test-Path -LiteralPath $refSrc)) { continue }
+        $simpleName = [System.IO.Path]::GetFileNameWithoutExtension($rl)
+        if ([string]::IsNullOrEmpty($simpleName) -or -not $seenRefNames.Add($simpleName)) { continue }
+        $fullRef = ([System.IO.Path]::GetFullPath(($refSrc -replace '/', '\'))) -replace '\\', '/'
+        $refEntries.Add((New-Object 'System.Collections.Generic.KeyValuePair[string,string]' ($simpleName, $fullRef)))
+    }
+
+    foreach ($fw in $sharedFrameworks) {
+        $fwRoot = Join-Path (Join-Path $env:DOTNET_ROOT 'shared') $fw
+        if (-not (Test-Path -LiteralPath $fwRoot)) { continue }
+        $bestDir = $null
+        foreach ($cand in Get-ChildItem -LiteralPath $fwRoot -Directory) {
+            if ($null -eq $bestDir -or (Compare-SemVerDir $cand.Name $bestDir.Name) -gt 0) {
+                $bestDir = $cand
+            }
+        }
+        if ($null -eq $bestDir) { continue }
+        foreach ($dllFile in Get-ChildItem -LiteralPath $bestDir.FullName -Filter '*.dll' -File) {
+            $simpleName = [System.IO.Path]::GetFileNameWithoutExtension($dllFile.Name)
+            if ([string]::IsNullOrEmpty($simpleName) -or -not $seenRefNames.Add($simpleName)) { continue }
+            $fullRef = $dllFile.FullName -replace '\\', '/'
+            $refEntries.Add((New-Object 'System.Collections.Generic.KeyValuePair[string,string]' ($simpleName, $fullRef)))
+        }
+    }
+
+    if ($refEntries.Count -gt 0) {
+        $escStage = (($stage -replace '\\', '/') -replace '\\', '\\') -replace '"', '\"'
+        $depsSb = New-Object System.Text.StringBuilder
+        [void] $depsSb.AppendLine('{')
+        [void] $depsSb.AppendLine('  "runtimeTarget": { "name": ".NETCoreApp,Version=v0.0" },')
+        [void] $depsSb.AppendLine('  "targets": {')
+        [void] $depsSb.AppendLine('    ".NETCoreApp,Version=v0.0": {')
+        for ($i = 0; $i -lt $refEntries.Count; $i++) {
+            $comma = if ($i -lt ($refEntries.Count - 1)) { ',' } else { '' }
+            $eName = ($refEntries[$i].Key -replace '\\', '\\') -replace '"', '\"'
+            $ePath = ($refEntries[$i].Value -replace '\\', '\\') -replace '"', '\"'
+            [void] $depsSb.AppendLine(('      "{0}/0.0.0": {{ "compile": {{ "{1}": {{}} }} }}{2}' -f $eName, $ePath, $comma))
+        }
+        [void] $depsSb.AppendLine('    }')
+        [void] $depsSb.AppendLine('  },')
+        [void] $depsSb.AppendLine('  "libraries": {')
+        for ($i = 0; $i -lt $refEntries.Count; $i++) {
+            $comma = if ($i -lt ($refEntries.Count - 1)) { ',' } else { '' }
+            $eName = ($refEntries[$i].Key -replace '\\', '\\') -replace '"', '\"'
+            [void] $depsSb.AppendLine(('    "{0}/0.0.0": {{ "type": "package", "serviceable": false, "sha512": "", "path": "{1}" }}{2}' -f $eName, $escStage, $comma))
+        }
+        [void] $depsSb.AppendLine('  }')
+        [void] $depsSb.AppendLine('}')
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $stage 'coverage.deps.json'), $depsSb.ToString(), $utf8NoBom)
+    }
 }
 
 # Under --noenable_runfiles there is no .runfiles tree to probe; rewrite
@@ -106,7 +200,9 @@ foreach ($rl in $stageFiles) {
 $runfilesTree = $null
 if ($RunfilesManifest.EndsWith('_manifest')) {
     $candidateTree = $RunfilesManifest.Substring(0, $RunfilesManifest.Length - 9)
-    if (Test-Path -LiteralPath $candidateTree) { $runfilesTree = $candidateTree }
+    if (Test-Path -LiteralPath (Join-Path $candidateTree ($testDllRl -replace '/', '\'))) {
+        $runfilesTree = $candidateTree
+    }
 }
 
 $manifestDepsFile = $null
@@ -170,7 +266,7 @@ if ($null -eq $runfilesTree) {
                         foreach ($sec in @('runtime', 'resources', 'native')) {
                             if (-not $libDict.ContainsKey($sec) -or $null -eq $libDict[$sec] -or $libDict[$sec].Count -eq 0) { continue }
                             $secDict = $libDict[$sec]
-                            $newSec = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+                            $newSec = [System.Collections.Generic.Dictionary[string,object]]::new()
                             foreach ($ak in $secDict.Keys) {
                                 $nk = $ak
                                 if ($resolvedMap.ContainsKey($nk)) {
@@ -192,7 +288,7 @@ if ($null -eq $runfilesTree) {
                 $manifestAppDir = Join-Path $testTmpDir '_rules_dotnet_app'
                 New-Item -ItemType Directory -Path $manifestAppDir -Force | Out-Null
                 $srcAppDir = [System.IO.Path]::GetDirectoryName($testDll)
-                $fullDepsJson = [System.IO.Path]::GetFullPath($depsJsonPath)
+                $fullDepsJson = [System.IO.Path]::GetFullPath($origDepsFile)
                 if (-not [string]::IsNullOrEmpty($srcAppDir) -and [System.IO.Directory]::Exists($srcAppDir)) {
                     $srcPrefix = $srcAppDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
                     $dirStack = New-Object System.Collections.Generic.Stack[string]
@@ -221,7 +317,7 @@ if ($null -eq $runfilesTree) {
                         }
                     }
                 }
-                $manifestDepsFile = Join-Path $manifestAppDir ([System.IO.Path]::GetFileName($depsJsonPath))
+                $manifestDepsFile = Join-Path $manifestAppDir ([System.IO.Path]::GetFileName($origDepsFile))
                 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
                 [System.IO.File]::WriteAllText($manifestDepsFile, $jsonSerializer.Serialize($depsDoc), $utf8NoBom)
             }
@@ -290,10 +386,8 @@ foreach ($arg in $TestArgs) {
 $toolArgs = New-Object System.Collections.Generic.List[string]
 if ($needsDotnetExec) { $toolArgs.Add('exec'); $toolArgs.Add($tool) }
 $toolArgs.Add($testDll)
-foreach ($dir in $includeDirs) {
-    $toolArgs.Add('--include-directory')
-    $toolArgs.Add((Join-Path $stage $dir))
-}
+$toolArgs.Add('--include-directory')
+$toolArgs.Add($stage)
 $toolArgs.AddRange([string[]]@(
     '--target', $dotnet,
     '--targetargs', $targetArgs,

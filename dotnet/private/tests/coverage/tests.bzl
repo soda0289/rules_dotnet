@@ -87,25 +87,19 @@ def _manifest_test_impl(ctx):
             "expected exactly one staged-file entry ending in {}, got {}".format(expected, lines),
         )
 
-    # "D <relative dir>" for each directory --include-directory has to be given,
-    # deduplicated here so neither launcher has to do it -- one per assembly
-    # directory, and none for the PDB-only entries.
+    # Instrumented assemblies are staged flat at $stage/<basename> and
+    # hard-linked at $stage/<rlocation>, so a single --include-directory $stage
+    # suffices and no per-assembly D entries are emitted.
     dirs = [line for line in lines if line.startswith("D ")]
-    asserts.equals(env, 2, len(dirs), "expected one directory entry per assembly, got {}".format(dirs))
-    for expected in ["lib/netstandard2.0", "lib2/netstandard2.0"]:
-        asserts.true(
-            env,
-            len([line for line in dirs if line.endswith(expected)]) == 1,
-            "expected exactly one directory entry ending in {}, got {}".format(expected, dirs),
-        )
+    asserts.equals(env, 0, len(dirs), "expected no D directory entries, got {}".format(dirs))
 
-    # The test assembly itself is never instrumented -- coverlet excludes it
-    # unless --include-test-assembly is passed, matching Bazel's
-    # --instrument_test_targets default.
+    # The test assembly itself is never instrumented or listed as a reference
+    # dependency -- coverlet excludes it unless --include-test-assembly is
+    # passed, matching Bazel's --instrument_test_targets default.
     asserts.true(
         env,
-        len([line for line in lines if line.startswith("F ") and "coverage_test" in line]) == 0,
-        "the test assembly should not be staged for instrumentation, got {}".format(lines),
+        len([line for line in lines if (line.startswith("F ") or line.startswith("R ")) and "coverage_test" in line]) == 0,
+        "the test assembly should not be staged or listed as R, got {}".format(lines),
     )
 
     # A target whose files are a single DLL has to be invoked via `dotnet exec`.
@@ -118,11 +112,24 @@ def _manifest_test_impl(ctx):
     )
 
     # NUnit comes from NuGet and carries no rules_dotnet-produced PDB, so it must
-    # not be staged.
+    # not be staged for instrumentation (F), but MUST be listed as a reference-only
+    # runtime dependency (R) so Mono.Cecil can resolve NuGet metadata (such as
+    # enum parameter defaults or custom attribute arguments) without failing IL
+    # rewriting.
     asserts.true(
         env,
-        len([line for line in lines if "nunit" in line.lower()]) == 0,
+        len([line for line in lines if line.startswith("F ") and "nunit" in line.lower()]) == 0,
         "NuGet assemblies should not be staged for instrumentation, got {}".format(lines),
+    )
+    asserts.true(
+        env,
+        len([line for line in lines if line.startswith("R ") and line.endswith("/nunit.framework.dll")]) == 1,
+        "expected nunit.framework.dll to be listed once as R for Cecil resolution, got {}".format(lines),
+    )
+    asserts.true(
+        env,
+        len([line for line in lines if line.startswith("R ") and (line.endswith("/lib.dll") or line.endswith("/lib2.dll"))]) == 0,
+        "staged first-party assemblies must not also appear in R, got {}".format(lines),
     )
 
     return analysistest.end(env)
@@ -133,7 +140,7 @@ _manifest_test = analysistest.make(
 )
 
 def _filtered_manifest_test_impl(ctx):
-    """Only assemblies matching `--instrumentation_filter` are staged."""
+    """Only assemblies matching `--instrumentation_filter` are staged; excluded deps stay resolvable via R."""
     env = analysistest.begin(ctx)
     action = _manifest_action(env)
 
@@ -141,19 +148,26 @@ def _filtered_manifest_test_impl(ctx):
     if action == None:
         return analysistest.end(env)
 
-    lines = [line for line in action.content.split("\n") if line.startswith("F ")]
+    all_lines = [line for line in action.content.split("\n") if line]
+    f_lines = [line for line in all_lines if line.startswith("F ")]
+    r_lines = [line for line in all_lines if line.startswith("R ")]
 
     for expected in ["lib/netstandard2.0/lib.dll", "lib/netstandard2.0/lib.pdb"]:
         asserts.true(
             env,
-            len([line for line in lines if line.endswith(expected)]) == 1,
-            "expected filtered assembly {} to be staged, got {}".format(expected, lines),
+            len([line for line in f_lines if line.endswith(expected)]) == 1,
+            "expected filtered assembly {} to be staged, got {}".format(expected, f_lines),
         )
 
     asserts.true(
         env,
-        len([line for line in lines if "lib2" in line]) == 0,
-        "unselected library lib2 should not be staged when excluded by --instrumentation_filter, got {}".format(lines),
+        len([line for line in f_lines if "lib2" in line]) == 0,
+        "unselected library lib2 should not be staged when excluded by --instrumentation_filter, got {}".format(f_lines),
+    )
+    asserts.true(
+        env,
+        len([line for line in r_lines if line.endswith("lib2/netstandard2.0/lib2.dll")]) == 1,
+        "excluded library lib2.dll should be listed in R so Cecil can resolve its types when instrumenting lib.dll, got {}".format(r_lines),
     )
 
     return analysistest.end(env)
@@ -206,6 +220,29 @@ _dotnet_tool_coverage_test = analysistest.make(
     },
 )
 
+def _shared_framework_manifest_test_impl(ctx):
+    """Additional shared frameworks (such as Microsoft.AspNetCore.App) are recorded as S entries."""
+    env = analysistest.begin(ctx)
+    action = _manifest_action(env)
+
+    asserts.true(env, action != None, "expected an instrumentation manifest to be written")
+    if action == None:
+        return analysistest.end(env)
+
+    s_lines = [line for line in action.content.split("\n") if line.startswith("S ")]
+    asserts.equals(
+        env,
+        ["S Microsoft.AspNetCore.App"],
+        s_lines,
+        "expected S Microsoft.AspNetCore.App for ASP.NET Core framework reference, got {}".format(s_lines),
+    )
+    return analysistest.end(env)
+
+_shared_framework_manifest_test = analysistest.make(
+    _shared_framework_manifest_test_impl,
+    config_settings = _COVERAGE_CONFIG,
+)
+
 # buildifier: disable=unnamed-macro
 def coverage_test_suite(name):
     """Test suite for coverage support.
@@ -228,12 +265,29 @@ def coverage_test_suite(name):
         deps = [":lib2"],
     )
 
+    csharp_library(
+        name = "aspnetcore_lib",
+        srcs = ["lib.cs"],
+        framework_references = ["Microsoft.AspNetCore.App"],
+        target_frameworks = ["net8.0"],
+        tags = ["manual"],
+        deps = [":lib2"],
+    )
+
     csharp_nunit_test(
         name = "coverage_test",
         srcs = ["libtest.cs"],
         tags = ["manual"],
         target_frameworks = ["net8.0"],
         deps = [":lib"],
+    )
+
+    csharp_nunit_test(
+        name = "aspnetcore_coverage_test",
+        srcs = ["libtest.cs"],
+        tags = ["manual"],
+        target_frameworks = ["net8.0"],
+        deps = [":aspnetcore_lib"],
     )
 
     _propagation_test(
@@ -261,6 +315,11 @@ def coverage_test_suite(name):
         target_under_test = ":coverage_test",
     )
 
+    _shared_framework_manifest_test(
+        name = "instrumentation_manifest_lists_extra_shared_frameworks",
+        target_under_test = ":aspnetcore_coverage_test",
+    )
+
     native.test_suite(
         name = name,
         tests = [
@@ -269,5 +328,6 @@ def coverage_test_suite(name):
             ":instrumentation_manifest_respects_instrumentation_filter",
             ":no_manifest_without_coverage",
             ":dotnet_tool_coverage_entrypoint_uses_rlocation_path",
+            ":instrumentation_manifest_lists_extra_shared_frameworks",
         ],
     )

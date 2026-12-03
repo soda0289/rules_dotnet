@@ -1,6 +1,13 @@
-namespace Coverage;
-
-public static class Lib2
+namespace Coverage
 {
-    public static int Triple(int x) => x * 3;
+    public enum ScaleMode
+    {
+        Default = 0,
+        Double = 1,
+    }
+
+    public static class Lib2
+    {
+        public static int Triple(int x) => x * 3;
+    }
 }

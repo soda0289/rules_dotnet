@@ -53,16 +53,26 @@ fi
 # Coverlet instruments by rewriting assembly IL in place, so it must never be
 # pointed at the runfiles tree: those entries are symlinks into the read-only
 # output base, and File.Copy(overwrite: true) follows a symlink and writes
-# straight through into bazel-out. Instead, copy the assemblies we want covered
-# into a private staging tree under TEST_TMPDIR, laid out by rlocation path:
+# straight through into bazel-out. Instead, stage each instrumented assembly and
+# PDB in two places under TEST_TMPDIR:
 #
-#   $stage/_main/some/pkg/lib/net9.0/lib.dll
+#   1. Flat at $stage/<basename>, passed via a single --include-directory "$stage".
+#      Coverlet's Mono.Cecil DefaultAssemblyResolver searches the directory of
+#      the module being instrumented, so flat staging lets sibling instrumented
+#      assemblies resolve cross-assembly metadata (such as enum parameter
+#      defaults and custom attribute arguments) without failing IL rewriting.
+#   2. Hard-linked at $stage/<rlocation>, so Coverlet's in-place IL/PDB writes on
+#      $stage/<basename> update the rlocation path too. generate_depsjson() keys
+#      each dependency by its rlocation path, and passing $stage via
+#      --additionalprobingpath makes the .NET host load the instrumented copies
+#      ahead of the uninstrumented runfiles.
 #
-# generate_depsjson() keys each dependency by its rlocation path, and the .Net
-# host resolves an asset as "<probe dir>/<asset key>", so passing the staging
-# root via --additionalprobingpath makes the runtime load the instrumented copies
-# without regenerating deps.json. Host CLI probe paths are consulted before the
-# runtimeconfig ones, so the staged copy wins over the original.
+# Uninstrumented runtime dependencies (NuGet packages and first-party libraries
+# excluded by --instrumentation_filter) and extra shared frameworks (such as
+# Microsoft.AspNetCore.App) cannot be copied into $stage without Coverlet
+# attempting to instrument them. Instead, write $stage/coverage.deps.json with
+# "compile" entries pointing to their read-only resolved paths so Coverlet's
+# NetstandardAwareAssemblyResolver resolves them on fallback without copying.
 stage="${TEST_TMPDIR:-/tmp}/_rules_dotnet_coverage_stage"
 rm -rf "$stage"
 mkdir -p "$stage"
@@ -70,32 +80,85 @@ mkdir -p "$stage"
 instrument_manifest="$(rlocation TEMPLATED_instrument_manifest)"
 coverage_tool="$(rlocation TEMPLATED_coverage_tool)"
 
-declare -a include_dirs=()
 staged_any=0
+staged_names="$stage/.staged_names"
+ref_list="$stage/.ref_assemblies"
+: > "$staged_names"
+: > "$ref_list"
 
-# Coverlet scans the directory of the module it is given, plus each
-# --include-directory, non-recursively. rules_dotnet gives every dependency its
-# own runfiles directory, so each staged directory has to be listed. The flag is
-# repeated rather than given a list: it is declared with
-# AllowMultipleArgumentsPerToken, which would otherwise swallow the positional
-# argument.
 while read -r kind value || [ -n "${kind:-}" ]; do
   case "$kind" in
     F)
-      src="$(rlocation "$value" || true)"
-      if [ -z "$src" ] || [ ! -e "$src" ]; then
-        continue
+      if ! src="$(rlocation "$value")" || [ -z "$src" ] || [ ! -f "$src" ]; then
+        echo >&2 "ERROR: coverage runfile '$value' could not be resolved to a file"
+        exit 1
       fi
 
+      base="${value##*/}"
+      flat="$stage/$base"
       dest="$stage/$value"
       mkdir -p "$(dirname "$dest")"
       # -L so a runfiles symlink is dereferenced into a real, writable file.
-      cp -L "$src" "$dest"
-      chmod u+w "$dest"
+      cp -L "$src" "$flat"
+      chmod u+w "$flat"
+      if [ "$flat" != "$dest" ]; then
+        ln -f "$flat" "$dest"
+      fi
+      if [ "${base##*.}" = "dll" ]; then
+        printf '%s\n' "${base%.dll}" >> "$staged_names"
+      fi
       staged_any=1
       ;;
-    D)
-      include_dirs+=("--include-directory" "$stage/$value")
+    R)
+      ref_src="$(rlocation "$value" || true)"
+      if [ -n "$ref_src" ] && [ -f "$ref_src" ]; then
+        base="${value##*/}"
+        printf '%s\t%s\n' "${base%.dll}" "$ref_src" >> "$ref_list"
+      fi
+      ;;
+    S)
+      fw_root="$DOTNET_ROOT/shared/$value"
+      if [ -d "$fw_root" ]; then
+        fw_dir="$(awk '
+          BEGIN {
+            best = ""
+            for (i = 1; i < ARGC; i++) {
+              cand = ARGV[i]
+              sub(/\/$/, "", cand)
+              ver = cand
+              sub(/^.*\//, "", ver)
+              if (best == "" || cmp_ver(ver, best_ver) > 0) {
+                best = cand
+                best_ver = ver
+              }
+            }
+            if (best != "") print best
+            exit 0
+          }
+          function cmp_ver(a, b,    na, nb, pa, pb, i, n, va, vb) {
+            na = split(a, pa, /[.-]/)
+            nb = split(b, pb, /[.-]/)
+            n = (na > nb) ? na : nb
+            for (i = 1; i <= n; i++) {
+              va = (i <= na) ? pa[i] : "0"
+              vb = (i <= nb) ? pb[i] : "0"
+              if (va ~ /^[0-9]+$/ && vb ~ /^[0-9]+$/) {
+                if ((va + 0) != (vb + 0)) return ((va + 0) > (vb + 0)) ? 1 : -1
+              } else if (va != vb) {
+                return (va > vb) ? 1 : -1
+              }
+            }
+            return 0
+          }
+        ' "$fw_root"/*)"
+        if [ -n "$fw_dir" ] && [ -d "$fw_dir" ]; then
+          for fw_dll in "$fw_dir"/*.dll; do
+            [ -f "$fw_dll" ] || continue
+            base="${fw_dll##*/}"
+            printf '%s\t%s\n' "${base%.dll}" "$fw_dll" >> "$ref_list"
+          done
+        fi
+      fi
       ;;
   esac
 done < "$instrument_manifest"
@@ -103,8 +166,58 @@ done < "$instrument_manifest"
 # Nothing to instrument (e.g. a test with no first-party library deps). Run the
 # test normally rather than handing the host a probing path it would ignore.
 if [ "$staged_any" -eq 0 ]; then
+  rm -f "$staged_names" "$ref_list"
   exec "$dotnet" exec --additionalprobingpath "$test_app_dir" "$test_dll" "$@"
 fi
+
+awk -v stage="$stage" '
+  function json_escape(s) {
+    gsub(/\\/, "\\\\", s)
+    gsub(/"/, "\\\"", s)
+    return s
+  }
+  FILENAME == ARGV[1] {
+    if ($0 != "") seen[$0] = 1
+    next
+  }
+  {
+    tab = index($0, "\t")
+    if (tab == 0) next
+    name = substr($0, 1, tab - 1)
+    path = substr($0, tab + 1)
+    if (name == "" || (name in seen)) next
+    seen[name] = 1
+    names[++n] = name
+    paths[n] = path
+  }
+  END {
+    if (n == 0) exit 0
+    esc_stage = json_escape(stage)
+    print "{"
+    print "  \"runtimeTarget\": { \"name\": \".NETCoreApp,Version=v0.0\" },"
+    print "  \"targets\": {"
+    print "    \".NETCoreApp,Version=v0.0\": {"
+    for (i = 1; i <= n; i++) {
+      comma = (i < n) ? "," : ""
+      printf "      \"%s/0.0.0\": { \"compile\": { \"%s\": {} } }%s\n", json_escape(names[i]), json_escape(paths[i]), comma
+    }
+    print "    }"
+    print "  },"
+    print "  \"libraries\": {"
+    for (i = 1; i <= n; i++) {
+      comma = (i < n) ? "," : ""
+      printf "    \"%s/0.0.0\": { \"type\": \"package\", \"serviceable\": false, \"sha512\": \"\", \"path\": \"%s\" }%s\n", json_escape(names[i]), esc_stage, comma
+    }
+    print "  }"
+    print "}"
+  }
+' "$staged_names" "$ref_list" > "$stage/coverage.deps.json.tmp"
+if [ -s "$stage/coverage.deps.json.tmp" ]; then
+  mv "$stage/coverage.deps.json.tmp" "$stage/coverage.deps.json"
+else
+  rm -f "$stage/coverage.deps.json.tmp"
+fi
+rm -f "$staged_names" "$ref_list"
 
 # Write into COVERAGE_DIR rather than COVERAGE_OUTPUT_FILE. collect_coverage.sh
 # runs the LCOV merger over COVERAGE_DIR and writes its result to
@@ -126,7 +239,7 @@ done
 set +o errexit
 TEMPLATED_coverage_invocation \
   "$test_dll" \
-  ${include_dirs[@]+"${include_dirs[@]}"} \
+  --include-directory "$stage" \
   --target "$dotnet" \
   --targetargs "$targetargs" \
   --format lcov \

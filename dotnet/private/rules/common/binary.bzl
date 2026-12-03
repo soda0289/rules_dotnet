@@ -15,6 +15,7 @@ load(
     "is_netframework",
     "is_standard_framework",
     "runtime_frameworks",
+    "select_runtime_variants",
     "shared_framework_version",
     "targets_windows",
     "to_rlocation_path",
@@ -162,7 +163,7 @@ def _coverage_tool_invocation(ctx):
 
     return to_rlocation_path(ctx, tool_file), invocation, needs_dotnet_exec
 
-def _create_launcher(ctx, is_windows, executable, toolchain, tfm, coverage_runfiles, transitive_runtime_deps):
+def _create_launcher(ctx, is_windows, executable, toolchain, tfm, coverage_runfiles, transitive_runtime_deps, binary_frameworks):
     launcher = ctx.actions.declare_file("{}.{}".format(executable.basename, "bat" if is_windows else "sh"), sibling = executable)
 
     if is_netframework(tfm):
@@ -203,31 +204,50 @@ def _create_launcher(ctx, is_windows, executable, toolchain, tfm, coverage_runfi
         #   T <rlocation path>   the coverage tool
         #   X <0|1>              whether the tool runs via `dotnet exec`
         #   A <arg>              an extra argument for the tool
-        #   F <rlocation path>   a file to stage (an assembly or its PDB)
-        #   D <relative dir>     a staged directory for --include-directory
+        #   F <rlocation path>   a file to stage and instrument (an assembly or its PDB)
+        #   R <rlocation path>   an uninstrumented runtime dependency DLL for Cecil resolution
+        #   S <framework name>   an additional shared framework for Cecil resolution
         #
         # The Windows runner takes all of it from this file so that no path has to
         # survive cmd quoting. The POSIX launcher gets N/E/T/A by template
-        # substitution and reads only the F and D lines, ignoring the rest.
-        # Directories are deduplicated here so neither launcher has to do it.
+        # substitution and reads F, R, and S lines from the manifest.
+        #
+        # Instrumented files (F) are copied flat into $stage/<basename> so Coverlet's
+        # DefaultAssemblyResolver finds sibling instrumented assemblies directly and a
+        # single `--include-directory $stage` covers the whole set, and hard-linked at
+        # $stage/<rlocation> so `dotnet exec --additionalprobingpath $stage` resolves
+        # the in-place-instrumented copies via the test's existing deps.json keys.
+        # Uninstrumented runtime DLLs (R -- NuGet packages and libraries excluded by
+        # --instrumentation_filter) and extra shared frameworks (S -- e.g.
+        # Microsoft.AspNetCore.App) cannot be staged in $stage without Coverlet
+        # attempting to instrument them, so the launcher records their resolved paths
+        # in a synthetic $stage/coverage.deps.json that Coverlet's
+        # NetstandardAwareAssemblyResolver reads on fallback.
         lines = [
             "N {}".format(to_rlocation_path(ctx, runtime.files_to_run.executable)),
             "E {}".format(to_rlocation_path(ctx, executable)),
             "T {}".format(coverage_tool_path),
             "X {}".format("1" if needs_dotnet_exec else "0"),
         ] + ["A {}".format(arg) for arg in extra_args]
-        seen_dirs = {}
+        staged_dll_basenames = {}
         for f in instrumented:
             rlocation_path = to_rlocation_path(ctx, f)
             lines.append("F {}".format(rlocation_path))
+            if f.extension == "dll":
+                staged_dll_basenames[f.basename] = True
 
-            if f.extension != "dll":
-                continue
-            directory = rlocation_path.rsplit("/", 1)[0]
-            if directory in seen_dirs:
-                continue
-            seen_dirs[directory] = True
-            lines.append("D {}".format(directory))
+        seen_ref_basenames = {}
+        for info in select_runtime_variants(transitive_runtime_deps):
+            for lib in info.libs:
+                if lib.extension != "dll":
+                    continue
+                if lib.basename == executable.basename or lib.basename in staged_dll_basenames or lib.basename in seen_ref_basenames:
+                    continue
+                seen_ref_basenames[lib.basename] = True
+                lines.append("R {}".format(to_rlocation_path(ctx, lib)))
+
+        for framework in binary_frameworks:
+            lines.append("S {}".format(framework))
 
         instrument_manifest = ctx.actions.declare_file(
             "{}.instrumented_assemblies".format(executable.basename),
@@ -543,13 +563,16 @@ def build_binary(ctx, compile_action, toolchain, runtime_toolchain = None, winex
     )
     transitive_runtime_deps = runtime_provider.deps.to_list()
 
+    # A dependency can bring in ASP.NET Core, Windows Forms, or WPF.
+    binary_frameworks = runtime_frameworks(runtime_provider, transitive_runtime_deps)
+
     is_netfx = is_netframework(tfm)
     is_windows = targets_windows(ctx)
     dll = runtime_provider.libs[0]
     assembly_name = runtime_provider.name
     out_dir = "{}/{}".format(ctx.label.name, tfm)
     coverage_runfiles = []
-    launcher = _create_launcher(ctx, is_windows, dll, runtime_toolchain, tfm, coverage_runfiles, transitive_runtime_deps)
+    launcher = _create_launcher(ctx, is_windows, dll, runtime_toolchain, tfm, coverage_runfiles, transitive_runtime_deps, binary_frameworks)
 
     # Everything staged next to the assembly is a runfile as well as an output,
     # so that it is there when the binary runs from an isolated runfiles tree.
@@ -566,8 +589,6 @@ def build_binary(ctx, compile_action, toolchain, runtime_toolchain = None, winex
     staged = appsetting_files + [entry.file for entry in runtime_provider.content_files]
     staged += _stage_inherited_content_files(ctx, out_dir, inherited_content_files)
 
-    # A dependency can bring in Windows Forms or WPF.
-    binary_frameworks = runtime_frameworks(runtime_provider, transitive_runtime_deps)
     check_windows_frameworks(ctx.label, tfm, binary_frameworks, transitively = True)
     reserved = _reserved_paths(dll, runtime_provider, appsetting_files, inherited_content_files)
 
